@@ -20,7 +20,10 @@ def propagate(r, host, core, er, et, k0, cutoffs, order, step, extrapolate, incr
     batch, energies, knots = er.shape
     shape = (batch, energies, order)
     a, b = (xp.empty(shape, dtype=xp.complex128) for _ in range(2))
-    block = _PROPAGATE_THREADS or (64 if a.size <= 2048 else 128)
+    block = 32 if increments is None else 64
+    if a.size > 2048:
+        block = 128
+    block = _PROPAGATE_THREADS or block
     dr, dt = increments if increments is not None else (er, et)
     args = (r, *(xp.ascontiguousarray(x) for x in (host, core, er, et, dr, dt, k0, cutoffs)),
             np.int32(a.size), np.int32(energies), np.int32(knots), np.int32(order),

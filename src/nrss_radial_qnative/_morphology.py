@@ -332,6 +332,7 @@ class RadialMorphology:
             batch_chunk = min(batch_chunk, max(1, max_pairs//energy_chunk))
         w = np.deg2rad(wedge)
         sector_weight = np.sin(w)/(2*w)
+        cutoff_step = step*(2 if extrapolate else 1) if xp is not np and solver == "maxwell" else None
         max_order = 0
         legal, valid_wave, diagnostic_tiles = [], [], []
         for b0 in range(0, len(case_ids), batch_chunk):
@@ -349,7 +350,8 @@ class RadialMorphology:
                     inc = (trace + ani, trace - ani/2)
                     er, et = (base, base) if solver == "distorted_born" else (base + inc[0], base + inc[1])
                     if plan is None:
-                        cutoffs, effective = multipoles(r[b], host, host**2+core, er, et, k0[e], order, xp)
+                        cutoffs, effective = multipoles(r[b], host, host**2+core, er, et, k0[e], order, xp,
+                                                        maximum_step_nm=cutoff_step)
                         a, bb = coefficients(r[b], host, host**2+core, er, et, k0[e], cutoffs, effective, step,
                                              extrapolate, inc if solver == "distorted_born" else None, xp)
                     else:

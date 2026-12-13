@@ -4,12 +4,22 @@ import numpy as np
 from scipy.special import hankel1, spherical_jn
 
 
-def multipoles(r, host, core, er, et, k0, order, xp):
+def multipoles(r, host, core, er, et, k0, order, xp, *, maximum_step_nm=None):
     size = k0[None, :] * r[:, -1, None]
     index = xp.maximum(abs(host), abs(xp.sqrt(core)))
     index = xp.maximum(index, xp.sqrt(xp.maximum(abs(er).max(axis=-1), abs(et).max(axis=-1))))
     y = size * index
     estimate = xp.ceil(y + 4.05 * xp.cbrt(y) + 8)
+    if order is None and maximum_step_nm is not None:
+        # The shorter tail was qualified for near-vacuum permittivities.
+        # Require the original RK4 stability bound to stay inactive over
+        # both integration passes, so reducing the tail leaves the mesh intact.
+        contrast = xp.maximum(abs(core - 1), abs(host**2 - 1))
+        contrast = xp.maximum(contrast, abs(er - 1).max(axis=-1))
+        contrast = xp.maximum(contrast, abs(et - 1).max(axis=-1))
+        cropped = 0.4 * r[:, 0, None] >= maximum_step_nm * (estimate + 1)
+        reduce_tail = (contrast <= 0.05) & cropped & (estimate <= 512)
+        estimate = xp.where(reduce_tail, estimate - 6, estimate)
     effective = int(estimate.max())
     if effective > 512:
         raise ValueError("size parameter exceeds the current 512-multipole solver envelope")

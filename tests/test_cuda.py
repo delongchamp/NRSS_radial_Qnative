@@ -2,9 +2,36 @@ import numpy as np
 import pytest
 
 from nrss_radial_qnative import RadialMorphology
-from test_radial import E, Q, shell
+from test_radial import E, Q, shell, sphere
 
 pytestmark = pytest.mark.cuda
+
+
+def test_maxwell_automatic_cuda_cutoff_preserves_stability_and_explicit_order():
+    cp = pytest.importorskip("cupy")
+    if not cp.cuda.runtime.getDeviceCount():
+        pytest.skip("CUDA device required")
+    cases = (
+        (*shell(), 0.025, 6),
+        (*shell(), 0.1, 0),
+        (*sphere([[0.0, 1.0, 2.4]]), 0.025, 0),
+        (*sphere([[23.15, 24, 26.3]], core=1.3+0.1j), 0.025, 0),
+    )
+    for payload, optics, step, reduction in cases:
+        cpu = RadialMorphology.from_radial_v1(payload, optics=optics)
+        resident = {k: cp.asarray(v) if isinstance(v, np.ndarray) else v for k, v in payload.items()}
+        gpu = RadialMorphology.from_radial_v1(resident, optics=optics)
+        options = dict(energy_eV=E, q_nm_inv=Q, radial_step_nm=step, include_amplitudes=True)
+        reference = cpu.run(**options)
+        conservative = reference["metadata"]["multipole_order"]
+        result = gpu.run(**options).to_host()
+        baseline = gpu.run(**options, multipole_order=conservative).to_host()
+        assert result["metadata"]["multipole_order"] == conservative - reduction
+        assert baseline["metadata"]["multipole_order"] == conservative
+        for component in ("p", "s"):
+            expected = baseline[component]
+            np.testing.assert_allclose(result[component], expected, rtol=1e-10,
+                                       atol=1e-10*np.max(abs(expected)))
 
 
 @pytest.mark.parametrize("solver", ["born", "maxwell", "distorted_born"])

@@ -29,7 +29,7 @@ Optical calibration is keyed by material ID and uses increasing `energy_eV` plus
 
 ## Solvers and observables
 
-- `maxwell` propagates electric and magnetic multipoles through the radial dielectric tensor and matches to outgoing spherical waves in the host. Refine `radial_step_nm` and `multipole_order` independently for new profile families.
+- `maxwell` propagates electric and magnetic multipoles through the radial dielectric tensor and matches to outgoing spherical waves in the host. Refine `radial_step_nm` and `multipole_order` independently for new profile families. The CUDA automatic cutoff uses a shorter tail for cropped profiles whose relative permittivities are within 0.05 of vacuum and whose radial mesh already satisfies the stability bound. Passing `multipole_order` selects an explicit cutoff.
 - `born` coherently integrates scalar and order-2 susceptibility contrast with spherical Bessel kernels. The constant core is integrated analytically, including its forward limit. Validate `quadrature_order` for widely spaced knots.
 - `distorted_born` adds the first variation in the dielectric tensor to full Maxwell amplitudes about the corresponding isotropic diffuse sphere. This is a plan-free calculation. Its approximation error depends on contrast, orientation, energy and proximity to an intensity minimum.
 
