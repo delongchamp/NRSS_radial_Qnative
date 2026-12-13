@@ -34,8 +34,8 @@ def main():
     order = xp.broadcast_to(-0.18*xp.exp(-((offsets - 0.6)/0.95)**2), radius.shape)
     payload = dict(schema="radial-morph/1", density_mode="volume_fraction",
                    case_ids=tuple(f"sphere {i}" for i in range(args.cases)), material_ids=("core", "medium"),
-                   r_nm=radius, phi=xp.stack((fraction, 1-fraction), axis=1),
-                   Qrr=xp.stack((xp.zeros_like(order), order), axis=1),
+                   r_nm=radius, phi=xp.ascontiguousarray(xp.stack((fraction, 1-fraction), axis=1)),
+                   Qrr=xp.ascontiguousarray(xp.stack((xp.zeros_like(order), order), axis=1)),
                    core_phi=xp.tile(xp.array([[1., 0.]]), (args.cases,1)),
                    exterior_phi=xp.tile(xp.array([[0., 1.]]), (args.cases,1)))
     optics = {
