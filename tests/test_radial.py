@@ -56,6 +56,13 @@ def test_cuda_maxwell_tile_planner_respects_scratch_and_q_cap():
     budget = 192*2**20
     assert maxwell_tiles((80, 188, 501), 2, 240, None, 0, None, budget) == (16, 64, 501)
     assert maxwell_tiles((2000, 1, 501), 2, 240, None, 0, None, budget) == (800, 1, 501)
+    assert maxwell_tiles((2000, 2, 501), 2, 240, None, 0, None, budget) == (512, 2, 501)
+    assert maxwell_tiles((2000, 3, 501), 2, 240, None, 0, None, budget) == (341, 3, 501)
+    assert maxwell_tiles((9, 13, 501), 2, 240, None, 0, None, budget) == (9, 13, 501)
+    assert maxwell_tiles((2000, 15, 501), 2, 240, None, 0, None, budget) == (68, 15, 501)
+    assert maxwell_tiles((2000, 16, 501), 2, 240, None, 0, None, budget) == (16, 16, 501)
+    assert maxwell_tiles((2000, 3, 501), 2, 10, 1, 2, 12, 7*3464) == (2, 3, 1)
+    assert maxwell_tiles((2000, 3, 501), 2, 10, 1, 2, 12, 2*3464) == (2, 1, 1)
     assert maxwell_tiles((80, 188, 501), 2, 240, 41, 0, None, budget) == (16, 64, 41)
     batch, energy, q_chunk = maxwell_tiles((80, 188, 501), 2, 240, None, 100, None, 2**20)
     assert (batch, energy) == (1, 1)

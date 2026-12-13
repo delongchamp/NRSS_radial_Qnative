@@ -20,8 +20,12 @@ def maxwell_tiles(shape, material_count, knots, q_chunk, chi_count, order, scrat
     pairs = scratch_bytes//(radial_bytes + angular_bytes*q_chunk)
     if pairs < 1:
         raise MemoryError("scratch_bytes is too small for one CUDA Maxwell tile")
-    batch_chunk = min(cases, 800 if energies == 1 else 16, pairs)
-    energy_chunk = min(energies, 64, pairs//batch_chunk)
+    if 1 < energies < 16 and pairs >= energies:
+        batch_chunk = min(cases, 1024//energies, pairs//energies)
+        energy_chunk = energies
+    else:
+        batch_chunk = min(cases, 800 if energies == 1 else 16, pairs)
+        energy_chunk = min(energies, 64, pairs//batch_chunk)
     return batch_chunk, energy_chunk, q_chunk
 
 
