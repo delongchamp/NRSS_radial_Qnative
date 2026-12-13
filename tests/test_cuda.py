@@ -34,6 +34,47 @@ def test_maxwell_automatic_cuda_cutoff_preserves_stability_and_explicit_order():
                                        atol=1e-10*np.max(abs(expected)))
 
 
+def test_maxwell_cuda_step_endpoints_on_nonuniform_meshes():
+    cp = pytest.importorskip("cupy")
+    if not cp.cuda.runtime.getDeviceCount():
+        pytest.skip("CUDA device required")
+    payload, optics = sphere(
+        [[23.901, 23.951, 24.0037, 24.177, 26.3], [0.0, 0.007, 0.103, 0.57, 4.3]],
+        core=1.105+0.08j, host=0.99+0.015j)
+    payload["phi"][:, 0] = [1, 0.88, 0.53, 0.19, 0.03]
+    payload["phi"][:, 1] = 1-payload["phi"][:, 0]
+    cpu = RadialMorphology.from_radial_v1(payload, optics=optics)
+    resident = {k: cp.asarray(v) if isinstance(v, np.ndarray) else v for k, v in payload.items()}
+    gpu = RadialMorphology.from_radial_v1(resident, optics=optics)
+    opts = dict(energy_eV=E, q_nm_inv=np.linspace(0, 1, 101), include_amplitudes=True, multipole_order=75)
+    reference = cpu.run(**opts)
+    result = gpu.run(**opts).to_host()
+    for component in ("p", "s"):
+        expected = reference[component]
+        scale = np.max(abs(expected), axis=-1, keepdims=True)
+        np.testing.assert_allclose(result[component]/scale, expected/scale, rtol=1e-9, atol=1e-9)
+
+
+def test_maxwell_automatic_tiles_preserve_order_and_manual_caps():
+    cp = pytest.importorskip("cupy")
+    if not cp.cuda.runtime.getDeviceCount():
+        pytest.skip("CUDA device required")
+    payload, optics = sphere([[x] for x in np.linspace(25, 17, 18)])
+    resident = {k: cp.asarray(v) if isinstance(v, np.ndarray) else v for k, v in payload.items()}
+    gpu = RadialMorphology.from_radial_v1(resident, optics=optics)
+    energy = np.linspace(E+0.5, E-0.5, 65)
+    auto = gpu.run(energy_eV=energy, q_nm_inv=Q)
+    manual = gpu.run(energy_eV=energy, q_nm_inv=Q, batch_chunk=16, result_residency="host")
+    assert (auto["metadata"]["batch_chunk"], auto["metadata"]["energy_chunk"]) == (16, 64)
+    assert (manual["metadata"]["batch_chunk"], manual["metadata"]["energy_chunk"]) == (16, 8)
+    assert auto["case_ids"] == manual["case_ids"] == payload["case_ids"]
+    np.testing.assert_array_equal(auto["energy_eV"].get(), energy)
+    np.testing.assert_array_equal(manual["energy_eV"], energy)
+    np.testing.assert_allclose(auto["I_para"].get(), manual["I_para"], rtol=1e-10)
+    mono = gpu.run(energy_eV=E, q_nm_inv=Q)
+    assert mono["metadata"]["batch_chunk"] == 18
+
+
 @pytest.mark.parametrize("solver", ["born", "maxwell", "distorted_born"])
 def test_cuda_borrow_stream_and_forced_tiles(solver):
     cp = pytest.importorskip("cupy")

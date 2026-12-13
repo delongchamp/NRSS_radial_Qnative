@@ -8,6 +8,23 @@ import numpy as np
 _PROPAGATE_THREADS = None
 
 
+def maxwell_tiles(shape, material_count, knots, q_chunk, chi_count, order, scratch_bytes):
+    """Select CUDA Maxwell tile caps against estimated temporary array storage."""
+    cases, energies, q_count = shape
+    # Radial contrasts, reductions and multipoles are live across q tiles.
+    radial_bytes = knots * (224 + 24*material_count) + 34*(order or 512) + 128
+    angular_bytes = 160 + 24*chi_count
+    if q_chunk is None:
+        q_chunk = max(1, (scratch_bytes - radial_bytes)//angular_bytes)
+    q_chunk = min(q_count, q_chunk)
+    pairs = scratch_bytes//(radial_bytes + angular_bytes*q_chunk)
+    if pairs < 1:
+        raise MemoryError("scratch_bytes is too small for one CUDA Maxwell tile")
+    batch_chunk = min(cases, 800 if energies == 1 else 16, pairs)
+    energy_chunk = min(energies, 64, pairs//batch_chunk)
+    return batch_chunk, energy_chunk, q_chunk
+
+
 @lru_cache(maxsize=1)
 def _module():
     import cupy as cp

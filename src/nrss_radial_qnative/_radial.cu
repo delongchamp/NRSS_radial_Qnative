@@ -144,9 +144,14 @@ __device__ Pair integrate(const double* r, Layers fields, Z host, Z core, double
         // Use the same stability bound for all waves sharing this profile.
         while (start < right) {
             const double remaining = right - start;
-            const double h = remaining <= 8e-15*fmax(right, 1.0) ? remaining
-                            : fmin(fmin(step, 0.4*start/(cutoff+1)), remaining);
-            const double stop = fmin(start + h, right);
+            const double tolerance = 8e-15*fmax(right, 1.0);
+            const double stability_step = 0.4*start/(cutoff+1);
+            const double h = remaining <= tolerance ? remaining : fmin(fmin(step, stability_step), remaining);
+            const double proposed = fmin(start + h, right);
+            // Finish a rounding-sized remainder in this step without crossing the stability bound.
+            const bool finish = !Distorted && left > 0 && step <= stability_step
+                                && remaining <= stability_step && right - proposed <= tolerance;
+            const double stop = finish ? right : proposed;
             const double middle = 0.5*(start + stop);
             const double x0 = k0*start, xm = k0*middle, x1 = k0*stop;
             const double g0 = ll/(x0*x0), gm = ll/(xm*xm), g1 = ll/(x1*x1);

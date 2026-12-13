@@ -227,8 +227,8 @@ class RadialMorphology:
             total_chi_wedge_deg: float = 90.0, result_layout: str = "i_para_i_perp",
             result_residency: str | None = None, precision: str = "float64", stream=None,
             radial_step_nm: float = 0.025, multipole_order: int | None = None,
-            extrapolate: bool = True, quadrature_order: int = 8, batch_chunk: int = 16,
-            energy_chunk: int = 8, q_chunk: int | None = None, scratch_bytes: int = 96*2**20,
+            extrapolate: bool = True, quadrature_order: int = 8, batch_chunk: int | None = None,
+            energy_chunk: int | None = None, q_chunk: int | None = None, scratch_bytes: int | None = None,
             include_amplitudes: bool = False, chi_deg=None, unsupported_q: str = "mask",
             distorted_plan: DistortedPlan | None = None) -> RadialResult:
         """Evaluate scattering on real vacuum q, preserving the input case and axis order."""
@@ -255,8 +255,12 @@ class RadialMorphology:
         if multipole_order is not None:
             multipole_order = _positive_int(multipole_order, "multipole_order", maximum=512)
         quadrature_order = _positive_int(quadrature_order, "quadrature_order", maximum=64)
-        batch_chunk = _positive_int(batch_chunk, "batch_chunk")
-        energy_chunk = _positive_int(energy_chunk, "energy_chunk")
+        automatic_tiles = xp is not np and solver == "maxwell" and batch_chunk is None and energy_chunk is None
+        if not automatic_tiles:
+            batch_chunk = 16 if batch_chunk is None else _positive_int(batch_chunk, "batch_chunk")
+            energy_chunk = 8 if energy_chunk is None else _positive_int(energy_chunk, "energy_chunk")
+        if scratch_bytes is None:
+            scratch_bytes = (192 if automatic_tiles else 96)*2**20
         scratch_bytes = _positive_int(scratch_bytes, "scratch_bytes")
         if q_chunk is not None:
             q_chunk = _positive_int(q_chunk, "q_chunk")
@@ -306,6 +310,10 @@ class RadialMorphology:
         ns = sample_optics(self._optics, energy, xp)
         r = xp.broadcast_to(data["r_nm"], (len(case_ids), data["phi"].shape[-1]))
         shape = (len(case_ids), energy.size, q.size)
+        if batch_chunk is None:
+            from ._cuda import maxwell_tiles
+            batch_chunk, energy_chunk, q_chunk = maxwell_tiles(
+                shape, data["phi"].shape[1], r.shape[-1], q_chunk, 0 if chi is None else chi.size, order, scratch)
         allocator = np if host_tiles else xp
         place = xp.asnumpy if host_tiles else lambda a: a
         result = {"case_ids": case_ids, "energy_eV": place(energy), "q_nm_inv": place(q)}
@@ -419,6 +427,9 @@ class RadialMorphology:
                                   distorted_plan_bytes=plan.nbytes if plan is not None else 0,
                                   output_device_to_host_bytes=sum(value.nbytes for value in result.values()
                                                                   if isinstance(value, np.ndarray)) if host_tiles else 0)
+        if xp is not np and solver == "maxwell":
+            result["metadata"].update(batch_chunk=min(batch_chunk, shape[0]), energy_chunk=min(energy_chunk, shape[1]),
+                                      q_chunk=q.size if q_chunk is None else min(q_chunk, q.size))
         return result
 
 

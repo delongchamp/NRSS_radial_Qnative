@@ -50,6 +50,20 @@ def independent_angles(a, b, mu, kh):
     return (1j/kh)*np.stack([(w*a)@tau+(w*b)@pi, (w*a)@pi+(w*b)@tau])
 
 
+def test_cuda_maxwell_tile_planner_respects_scratch_and_q_cap():
+    from nrss_radial_qnative._cuda import maxwell_tiles
+
+    budget = 192*2**20
+    assert maxwell_tiles((80, 188, 501), 2, 240, None, 0, None, budget) == (16, 64, 501)
+    assert maxwell_tiles((2000, 1, 501), 2, 240, None, 0, None, budget) == (800, 1, 501)
+    assert maxwell_tiles((80, 188, 501), 2, 240, 41, 0, None, budget) == (16, 64, 41)
+    batch, energy, q_chunk = maxwell_tiles((80, 188, 501), 2, 240, None, 100, None, 2**20)
+    assert (batch, energy) == (1, 1)
+    assert 0 < q_chunk < 501
+    with pytest.raises(MemoryError, match="one CUDA Maxwell tile"):
+        maxwell_tiles((80, 188, 501), 2, 240, 501, 0, None, 1)
+
+
 def test_borrow_copy_mixed_materials_and_bad_inputs():
     data, optics = sphere([[18, 18.3, 19.4]])
     original = data["phi"]
