@@ -163,10 +163,11 @@ __device__ Pair integrate(const double* r, Layers fields, Z host, Z core, double
     return {match(tm, reg, out, 1.0/host, Distorted), match(te, reg, out, host, Distorted)};
 }
 
-extern "C" __global__ void radial_propagate(const double* r_data, const Z* host_data,
+template <bool Distorted>
+__global__ void radial_propagate(const double* r_data, const Z* host_data,
         const Z* core_data, const Z* er, const Z* et, const Z* dr, const Z* dt,
         const double* k_data, const int* cutoffs, int count, int energies, int knots,
-        int order, int radius_stride, double step, int extrapolate, int distorted, Z* a, Z* b) {
+        int order, int radius_stride, double step, int extrapolate, Z* a, Z* b) {
     const int lane = blockDim.x*blockIdx.x + threadIdx.x;
     if (lane >= count) return;
     const int profile = lane/order, ell = lane%order + 1;
@@ -185,13 +186,11 @@ extern "C" __global__ void radial_propagate(const double* r_data, const Z* host_
     const Pair inner = regular(k0*start*start_index, ell, false);
     const Pair reg = regular(z, ell, true), out = outgoing(z, ell);
     const int offset = profile*knots;
-    const Layers layer = {er + offset, et + offset, distorted ? dr + offset : dr,
-                          distorted ? dt + offset : dt};
-    Pair f = distorted ? integrate<true>(r, layer, host, core, k0, knots, ell, cutoff, step, reg, out, inner)
-                       : integrate<false>(r, layer, host, core, k0, knots, ell, cutoff, step, reg, out, inner);
+    const Layers layer = {er + offset, et + offset, Distorted ? dr + offset : dr,
+                          Distorted ? dt + offset : dt};
+    Pair f = integrate<Distorted>(r, layer, host, core, k0, knots, ell, cutoff, step, reg, out, inner);
     if (extrapolate && knots > 1) {
-        const Pair c = distorted ? integrate<true>(r, layer, host, core, k0, knots, ell, cutoff, 2*step, reg, out, inner)
-                                 : integrate<false>(r, layer, host, core, k0, knots, ell, cutoff, 2*step, reg, out, inner);
+        const Pair c = integrate<Distorted>(r, layer, host, core, k0, knots, ell, cutoff, 2*step, reg, out, inner);
         f.u += (f.u - c.u)/15.0;
         f.v += (f.v - c.v)/15.0;
     }

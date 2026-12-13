@@ -10,10 +10,11 @@ def multipoles(r, host, core, er, et, k0, order, xp):
     index = xp.maximum(index, xp.sqrt(xp.maximum(abs(er).max(axis=-1), abs(et).max(axis=-1))))
     y = size * index
     estimate = xp.ceil(y + 4.05 * xp.cbrt(y) + 8)
-    if bool((estimate > 512).any()):
+    effective = int(estimate.max())
+    if effective > 512:
         raise ValueError("size parameter exceeds the current 512-multipole solver envelope")
     if order is None:
-        return estimate.astype(xp.int32), int(estimate.max())
+        return estimate.astype(xp.int32), effective
     return xp.full(estimate.shape, order, dtype=xp.int32), order
 
 
@@ -35,10 +36,7 @@ def angular(a, b, mu, kh, xp):
     return 1j*p/kh[..., None], 1j*s/kh[..., None]
 
 
-def coefficients(r, host, core, er, et, k0, cutoffs, order, step_nm, extrapolate, increments, xp):
-    if xp is not np:
-        from ._cuda import propagate
-        return propagate(r, host, core, er, et, k0, cutoffs, order, step_nm, extrapolate, increments, xp)
+def _active_waves(r, host, k0, cutoffs, order):
     waves = np.arange(1, order + 1)[None, None, :]
     active = waves <= cutoffs[..., None]
     # Very high orders at tiny arguments have unrepresentable outgoing functions.
@@ -47,7 +45,14 @@ def coefficients(r, host, core, er, et, k0, cutoffs, order, step_nm, extrapolate
     upper = np.maximum(outer_argument, 1e-100)[..., None]
     with np.errstate(divide="ignore"):
         active = active & ((waves <= upper) | (waves * np.log(np.e * upper / (2*waves)) > -330))
-    ell = np.where(active, waves, 1)
+    return active, np.where(active, waves, 1)
+
+
+def coefficients(r, host, core, er, et, k0, cutoffs, order, step_nm, extrapolate, increments, xp):
+    if xp is not np:
+        from ._cuda import propagate
+        return propagate(r, host, core, er, et, k0, cutoffs, order, step_nm, extrapolate, increments, xp)
+    active, ell = _active_waves(r, host, k0, cutoffs, order)
     fine = _integrate(r, host, core, er, et, k0, ell, step_nm, increments)
     if extrapolate and r.shape[-1] > 1:
         coarse = _integrate(r, host, core, er, et, k0, ell, 2*step_nm, increments)
@@ -67,7 +72,18 @@ def _riccati(ell, z, outgoing=False):
     return current, previous - ell*current/z
 
 
-def _integrate(r, host, core, er, et, k0, ell, step_nm, increments):
+def sensitivity_coefficients(r, host, core, base, k0, cutoffs, order, step_nm, extrapolate):
+    """Zero-order multipoles and knot sensitivities of a diffuse isotropic sphere."""
+    active, ell = _active_waves(r, host, k0, cutoffs, order)
+    fine, weights = _integrate(r, host, core, base, base, k0, ell, step_nm, None, sensitivity=True)
+    if extrapolate and r.shape[-1] > 1:
+        coarse, coarse_weights = _integrate(r, host, core, base, base, k0, ell, 2*step_nm, None, sensitivity=True)
+        fine += (fine-coarse)/15
+        weights += (weights-coarse_weights)/15
+    return np.where(active[None], fine, 0), np.where(active[None, ..., None], weights, 0)
+
+
+def _integrate(r, host, core, er, et, k0, ell, step_nm, increments, *, sensitivity=False):
     end = r[:, -1, None]
     first = r[:, 0, None]
     if r.shape[-1] > 1:
@@ -91,6 +107,15 @@ def _integrate(r, host, core, er, et, k0, ell, step_nm, increments):
     du = np.zeros_like(u) if increments is not None else None
     dv = np.zeros_like(v) if increments is not None else None
     angular_factor = ell*(ell+1)
+    weights = np.zeros((3, *ell.shape, r.shape[-1]), dtype=complex) if sensitivity else None
+
+    def record(shell, fraction, h, state_u, state_v):
+        radius = r[:, shell, None] + fraction*(r[:, shell+1, None] - r[:, shell, None])
+        epsilon = er[..., shell] + fraction*(er[..., shell+1] - er[..., shell])
+        factors = np.stack([state_u[0]**2, state_v[1]**2,
+                            angular_factor*(state_u[1]/(k0[None, :]*radius*epsilon)[..., None])**2])
+        weights[..., shell] += h*(1-fraction[..., None])*factors
+        weights[..., shell+1] += h*fraction[..., None]*factors
 
     def matrix(radius, shell, fraction):
         t = (et[..., shell] + fraction*(et[..., shell+1] - et[..., shell]))[..., None]
@@ -125,11 +150,21 @@ def _integrate(r, host, core, er, et, k0, ell, step_nm, increments):
             middle_matrix = matrix(middle, shell, (middle - left)/width)
             end_matrix = matrix(stop, shell, (stop - left)/width)
             h = (k0[None, :]*(stop - start))[..., None]
-            u, v, du, dv = _rk4(u, v, du, dv, start_matrix, middle_matrix, end_matrix, h)
+            recorder = None
+            if sensitivity:
+                fractions = ((start-left)/width, (middle-left)/width, (middle-left)/width, (stop-left)/width)
+                def recorder(stages):
+                    for fraction, factor, (state_u, state_v) in zip(fractions, (1,2,2,1), stages):
+                        record(shell, fraction, h*factor/6, state_u, state_v)
+            u, v, du, dv = _rk4(u, v, du, dv, start_matrix, middle_matrix, end_matrix, h, recorder)
             mag = np.maximum(abs(u), abs(v))
             scale = np.where((mag > 1e60) | (mag < 1e-60), np.maximum(mag, 1e-300), 1)
             u /= scale
             v /= scale
+            if sensitivity and (scale != 1).any():
+                response_scale = scale[[0,1,1], ..., None]
+                weights /= response_scale
+                weights /= response_scale
             if du is not None:
                 du /= scale
                 dv /= scale
@@ -145,10 +180,16 @@ def _integrate(r, host, core, er, et, k0, ell, step_nm, increments):
     c = (u*v_regular - v*regular)/denominator
     if du is not None:
         c += ((du*v_regular - dv*regular) - c*(du*v_outgoing - dv*outgoing))/denominator
+    if sensitivity:
+        # Riccati Wronskian is i for exp(-i omega t) and the outgoing Hankel branch.
+        factor = np.stack([1j*n, 1j/n, 1j/n])
+        response_denominator = denominator[[0,1,1]]
+        weights *= ((factor / response_denominator) / response_denominator)[..., None]
+        return c, weights
     return c
 
 
-def _rk4(u, v, du, dv, start, middle, end, h):
+def _rk4(u, v, du, dv, start, middle, end, h, recorder=None):
     def slope(state, matrix):
         y, z = state[:2]
         alpha, beta = matrix[:2]
@@ -160,8 +201,13 @@ def _rk4(u, v, du, dv, start, middle, end, h):
 
     state = (u, v) if du is None else (u, v, du, dv)
     k1 = slope(state, start)
-    k2 = slope(tuple(y + h*k/2 for y, k in zip(state, k1)), middle)
-    k3 = slope(tuple(y + h*k/2 for y, k in zip(state, k2)), middle)
-    k4 = slope(tuple(y + h*k for y, k in zip(state, k3)), end)
+    stage2 = tuple(y + h*k/2 for y, k in zip(state, k1))
+    k2 = slope(stage2, middle)
+    stage3 = tuple(y + h*k/2 for y, k in zip(state, k2))
+    k3 = slope(stage3, middle)
+    stage4 = tuple(y + h*k for y, k in zip(state, k3))
+    k4 = slope(stage4, end)
+    if recorder is not None:
+        recorder((state, stage2, stage3, stage4))
     result = tuple(y + h/6*(a + 2*(b + c) + d) for y, a, b, c, d in zip(state, k1, k2, k3, k4))
     return (*result, None, None) if du is None else result

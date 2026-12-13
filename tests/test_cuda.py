@@ -34,6 +34,9 @@ def test_cuda_borrow_stream_and_forced_tiles(solver):
     result = gpu.run(**kwargs, stream=solve_stream)
     assert result["metadata"]["backend"] == "cupy"
     assert result["metadata"]["copied_field_bytes"] == 0
+    tiled_host = gpu.run(**kwargs, stream=solve_stream, result_residency="host")
+    np.testing.assert_allclose(tiled_host["I_para"], reference["I_para"], rtol=1e-8)
+    assert tiled_host["metadata"]["output_device_to_host_bytes"] > 0
     assert isinstance(result["I_para"], cp.ndarray)
     result.wait_on(consumer)
     with consumer:

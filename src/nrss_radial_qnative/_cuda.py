@@ -5,25 +5,28 @@ from importlib.resources import files
 
 import numpy as np
 
+_PROPAGATE_THREADS = None
+
 
 @lru_cache(maxsize=1)
 def _module():
     import cupy as cp
 
-    return cp.RawModule(code=files(__package__).joinpath("_radial.cu").read_text())
+    return cp.RawModule(code=files(__package__).joinpath("_radial.cu").read_text(),
+                        name_expressions=("radial_propagate<false>", "radial_propagate<true>"))
 
 
 def propagate(r, host, core, er, et, k0, cutoffs, order, step, extrapolate, increments, xp):
-    block = 128
     batch, energies, knots = er.shape
     shape = (batch, energies, order)
     a, b = (xp.empty(shape, dtype=xp.complex128) for _ in range(2))
+    block = _PROPAGATE_THREADS or (64 if a.size <= 2048 else 128)
     dr, dt = increments if increments is not None else (er, et)
     args = (r, *(xp.ascontiguousarray(x) for x in (host, core, er, et, dr, dt, k0, cutoffs)),
             np.int32(a.size), np.int32(energies), np.int32(knots), np.int32(order),
-            np.int32(r.strides[0]//r.itemsize), np.float64(step), np.int32(extrapolate),
-            np.int32(increments is not None), a, b)
-    _module().get_function("radial_propagate")(((a.size+block-1)//block,), (block,), args)
+            np.int32(r.strides[0]//r.itemsize), np.float64(step), np.int32(extrapolate), a, b)
+    kernel = "radial_propagate<false>" if increments is None else "radial_propagate<true>"
+    _module().get_function(kernel)(((a.size+block-1)//block,), (block,), args)
     return a, b
 
 

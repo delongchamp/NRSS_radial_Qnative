@@ -42,3 +42,9 @@ For Cartesian comparisons, use `born` with `unit` geometry. `nrss_radial_qnative
 ## Device handoff
 
 Construct on the producing stream or pass `producer_event` and the receiving `stream`. A borrowed morphology keeps the original arrays reachable. Synchronize consumers before changing those arrays, then call `mark_modified` on the writing stream. CuPy runs use device outputs by default. Use `result.wait_on(consumer_stream)` before consuming on a different stream. `result.to_host()` and `result.to_xarray()` are explicit output boundaries. `batch_chunk`, `energy_chunk`, `q_chunk` and `scratch_bytes` bound work tiles. Full returned arrays still occupy memory in the requested residency.
+
+For repeated NumPy evaluations about the same isotropic reference, `morph.prepare_distorted(energy_eV=..., max_bytes=...)` constructs an immutable sensitivity plan. Pass it to `morph.run(solver="distorted_born", distorted_plan=plan, ...)` with the same energies and numerical controls. Other morphologies can use the plan when their radii, composition, core, exterior and optics match. The plan supports changes in signed order, case ordering and q. A marked mutation of the plan's source invalidates it. CUDA currently evaluates distorted Born directly through the tangent equations.
+
+For explicit host output from CUDA, set `result_residency="host"` to transfer tiles as they finish. A device result can also be transferred afterward with `to_host()`.
+
+Run `python examples/benchmark.py --backend cupy --cases 80 --energies 188` for a synthetic resident timing. Cold and synchronized warm times are reported separately.

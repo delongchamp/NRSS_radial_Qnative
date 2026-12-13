@@ -25,3 +25,6 @@ markers = ["cuda: requires a working CuPy CUDA installation"]
 
 [tool.uv]
 conflicts = [[{extra = "cuda12"}, {extra = "cuda13"}]]
+
+[tool.uv.build-backend]
+source-include = ["examples/**", "tests/**", "uv.lock"]

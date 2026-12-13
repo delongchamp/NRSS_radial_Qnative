@@ -10,17 +10,21 @@ class BornQuadrature:
         self.weights = xp.asarray(weights / 2)
         self.upload_bytes = self.nodes.nbytes + self.weights.nbytes if xp is not np else 0
 
-    def amplitudes(self, r, core, scalar, anisotropy, k0, mu, qh, xp):
-        half_width = xp.diff(r, axis=-1)[:, :, None]
-        radius = r[:, :-1, None] + half_width * self.nodes
-        measure = radius**2 * half_width * self.weights
+    def amplitudes(self, r, core, scalar, anisotropy, k0, mu, qh, xp, *, energy_independent=False):
+        width = xp.diff(r, axis=-1)[:, :, None]
+        radius = r[:, :-1, None] + width * self.nodes
+        measure = radius**2 * width * self.weights
         scalar = scalar[..., :-1, None] + xp.diff(scalar, axis=-1)[..., None] * self.nodes
         anisotropy = anisotropy[..., :-1, None] + xp.diff(anisotropy, axis=-1)[..., None] * self.nodes
-        z = radius[:, None, :, :, None] * qh[:, :, None, None, :]
+        if energy_independent:
+            z = radius[:, :, :, None] * qh[None, None, None, :]
+            contraction = "berk,brkq->beq"
+        else:
+            z = radius[:, None, :, :, None] * qh[:, :, None, None, :]
+            contraction = "berk,berkq->beq"
         j0, j2 = _bessel(z, xp)
-        measure = measure[:, None, ...]
-        f0 = xp.einsum("berk,berkq->beq", scalar * measure, j0)
-        f2 = -xp.einsum("berk,berkq->beq", anisotropy * measure, j2)
+        f0 = xp.einsum(contraction, scalar * measure[:, None], j0)
+        f2 = -xp.einsum(contraction, anisotropy * measure[:, None], j2)
         radius0 = r[:, :1, None]
         f0 += core[..., None] * radius0**3 * _j1_over_z(qh * radius0, xp)
         f0 *= k0[None, :, None]**2

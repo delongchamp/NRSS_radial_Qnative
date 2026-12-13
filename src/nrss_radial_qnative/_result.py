@@ -33,7 +33,9 @@ class RadialResult(Mapping[str, Any]):
         self._event.synchronize()
         data = {key: value.get() if hasattr(value, "__cuda_array_interface__") else value
                 for key, value in self.items()}
-        data["metadata"] = {**data["metadata"], "result_residency": "host"}
+        data["metadata"] = {**data["metadata"], "result_residency": "host",
+                            "output_device_to_host_bytes": sum(value.nbytes for value in self.values()
+                                                               if hasattr(value, "__cuda_array_interface__"))}
         return RadialResult(data)
 
     def to_xarray(self):

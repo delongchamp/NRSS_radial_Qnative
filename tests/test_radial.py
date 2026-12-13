@@ -3,6 +3,7 @@ from weakref import ref
 import miepython
 import numpy as np
 import pytest
+from scipy.integrate import trapezoid
 from scipy.special import jv, yv, spherical_jn, spherical_yn
 
 from nrss_radial_qnative import RadialMorphology
@@ -83,7 +84,7 @@ def test_born_analytic_sphere_and_numerical_wedges():
     p = (1-0.5*(Q/K)**2)*s
     np.testing.assert_allclose(f["p"][0,0], p, rtol=1e-12)
     np.testing.assert_allclose(f["s"][0,0], s, rtol=1e-12)
-    mean = np.trapezoid(f["I_chi"], f["chi_deg"], axis=-1)/90
+    mean = trapezoid(f["I_chi"], f["chi_deg"], axis=-1)/90
     np.testing.assert_allclose(f["I_para"], mean, rtol=2e-9)
     assert (sectors(f)[..., 1:] < 0).all()
     g = run(data, optics, q_nm_inv=[0, 1.0, 3.0], result_layout="i_a", solver="born")
@@ -210,3 +211,75 @@ def test_centered_weak_contrast_limit():
         maxwell = (forward[0][key]-forward[1][key])/(2*h)
         born = (forward[2][key]-forward[3][key])/(2*h)
         assert peak_error(maxwell,born) < 1e-6
+
+
+def test_distorted_plan_reuses_matching_baselines_and_rejects_changes():
+    a, optics = shell()
+    b, _ = shell(-0.2)
+    prep = RadialMorphology.from_radial_v1(a, optics=optics)
+    options = dict(energy_eV=[E,E+0.1], radial_step_nm=0.025)
+    with pytest.raises(MemoryError):
+        prep.prepare_distorted(max_bytes=1, **options)
+    plan = prep.prepare_distorted(**options)
+    payload = dict(a, case_ids=("B", "A"), r_nm=a["r_nm"][0].copy(),
+                   **{key: np.concatenate((b[key], a[key])) for key in ("phi", "Qrr", "core_phi", "exterior_phi")})
+    mix = RadialMorphology.from_radial_v1(payload, optics=optics)
+    options |= dict(solver="distorted_born", include_amplitudes=True, q_nm_inv=Q, energy_chunk=1)
+    exact = mix.run(**options)
+    cached = mix.run(distorted_plan=plan, **options)
+    assert cached["metadata"]["distorted_plan_bytes"] == plan.nbytes
+    for key in ("p", "s"):
+        assert peak_error(cached[key], exact[key]) < 1e-8
+    payload["r_nm"][-1] += 0.03
+    mix.mark_modified()
+    with pytest.raises(ValueError, match="baseline differs"):
+        mix.run(distorted_plan=plan, **options)
+    prep.mark_modified()
+    with pytest.raises(ValueError, match="mutation"):
+        prep.run(distorted_plan=plan, **options)
+    assert prep.run(energy_eV=E, q_nm_inv=0.1)["metadata"]["solver"] == "maxwell"
+
+
+def test_absorbing_high_multipole_sphere_and_multienergy_unit():
+    data, optics = sphere([[36.875]], core=1.35+0.22j)
+    out = run(data,optics, geometry="unit", multipole_order=126)
+    a, b = miepython.an_bn(1.35-0.22j, 36.875*K, 126)
+    expected = independent_angles(a,b,1-0.5*(Q/K)**2,K)
+    assert peak_error(np.stack([out["p"][0,0],out["s"][0,0]]),expected) < 1e-8
+    layer, optics = shell()
+    both = run(layer,optics,solver="born",geometry="unit",energy_eV=[E-0.2,E+0.2])
+    for idx, e in enumerate([E-0.2,E+0.2]):
+        one = run(layer,optics,solver="born",geometry="unit",energy_eV=e)
+        np.testing.assert_allclose(both["p"][:,idx],one["p"][:,0],rtol=1e-13)
+
+
+def test_two_slot_optical_tensor_and_explicit_density_law():
+    from nrss_radial_qnative._optics import contrasts
+    ne, no = np.array([[0.991+0.003j]]), np.array([[0.999+0.0002j]])
+    order = np.array([-0.5,0.0,1.0])
+    fraction = 0.64
+    chi, core, baseline, trace, radial = contrasts(
+        np.full((1,1,3),fraction), order.reshape(1,1,-1), np.array([[0.2]]), np.array([[0.1]]),
+        ne,no,np)
+    radial_axis = np.array([2.,-1.,3.])
+    radial_axis /= np.linalg.norm(radial_axis)
+    tangent = np.cross(radial_axis,np.array([0.,0.,1.]))
+    tangent /= np.linalg.norm(tangent)
+    extra = np.cross(radial_axis,tangent)
+    eye = np.eye(3)
+    T = lambda axis: (3*np.outer(axis,axis)-eye)/2
+    n_e,n_o = ne.item(),no.item()
+    mean = ((n_e+2*n_o)/3)**2-1
+    full = lambda axis,s: (mean+2/9*(n_e-n_o)**2*s)*eye+2/3*(n_e*n_e-n_o*n_o)*s*T(axis)
+    for j,s in enumerate(order):
+        expected = full(radial_axis,s) if s>=0 else (full(tangent,-2*s)+full(extra,-2*s))/2
+        actual = (chi.item()+baseline[0,0,j]+trace[0,0,j])*eye+radial[0,0,j]*T(radial_axis)
+        np.testing.assert_allclose(actual,fraction*expected,atol=1e-16)
+    np.testing.assert_allclose(core,0.1*mean)
+    data,optics = sphere([[8.]])
+    data["density_mode"] = "relative_density"
+    data["phi"] *= 1.1
+    with pytest.raises(ValueError,match="density_to_susceptibility"):
+        RadialMorphology.from_radial_v1(data,optics=optics)
+    data["density_to_susceptibility"] = "linear"
+    assert np.isfinite(run(data,optics)["I_para"]).all()
