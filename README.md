@@ -1,0 +1,44 @@
+# NRSS radial Q-native
+
+`nrss_radial_qnative` computes single-particle scattering for spherical composition profiles and signed radial uniaxial order. It accepts `radial-morph/1` arrays and evaluates directly on a requested vacuum momentum-transfer grid in nm⁻¹. Full vector Maxwell with Snell geometry is the default.
+
+## Install
+
+```bash
+uv sync --locked --python 3.12
+uv run --frozen pytest -m 'not cuda'
+uv run --frozen python examples/sphere_and_shell.py
+```
+
+The CPU package installs without CUDA, SCFT or Cartesian NRSS. For GPU work select `--extra cuda13` or `--extra cuda12` with a matching CUDA toolkit and driver. Opt-in `optics` and `xarray` extras provide HDF5 optics loading and labeled output.
+
+## Run
+
+```python
+from nrss_radial_qnative import RadialMorphology
+
+morph = RadialMorphology.from_radial_v1(payload, optics=optics, copy=False)
+result = morph.run(energy_eV=[284.8], q_nm_inv=[0, 0.178, 0.414])
+parallel = result["I_para"]          # [case, energy, q]
+perpendicular = result["I_perp"]
+```
+
+The mapping contains `schema="radial-morph/1"`, `density_mode`, `case_ids` and `material_ids` as tuples, absolute `r_nm` as `[R]` or `[B,R]`, `phi` and signed `Qrr` as `[B,C,R]`, and isotropic `core_phi` and `exterior_phi` as `[B,C]`. Optional `M` and `Grr` are validated as a pair. Compatible arrays use C-contiguous FP64 in a single NumPy or CuPy namespace and device. Volume fractions close at each knot. `relative_density` requires `density_to_susceptibility="linear"` and densities in each constituent's own reference-density units. Profiles with different knot counts belong in separate batches.
+
+Optical calibration is keyed by material ID and uses increasing `energy_eV` plus complex `n_e` and `n_o`, with the passive convention `n = 1 − δ + i β` for `exp(−iωt)`. The two-slot uniaxial law retains the scalar order-dependent trace term. The solver interpolates optical contrasts linearly in radius and uses constant, isotropic material below the first knot and above the last knot. A first knot at zero requires regular isotropy there. The jump to the exterior occurs at the last knot.
+
+## Solvers and observables
+
+- `maxwell` propagates electric and magnetic multipoles through the radial dielectric tensor and matches to outgoing spherical waves in the host. Refine `radial_step_nm` and `multipole_order` independently for new profile families.
+- `born` coherently integrates scalar and order-2 susceptibility contrast with spherical Bessel kernels. The constant core is integrated analytically, including its forward limit. Validate `quadrature_order` for widely spaced knots.
+- `distorted_born` adds the first variation in the dielectric tensor to full Maxwell amplitudes about the corresponding isotropic diffuse sphere. This is a plan-free calculation. Its approximation error depends on contrast, orientation, energy and proximity to an intensity minimum.
+
+`snell` fixes the detector transverse vacuum momentum and analytically continues the internal angle in an absorbing host. `bulk` retains the vacuum angle in the physical host. `unit` sets the propagation index to one while retaining the host-subtracted susceptibility. The model omits film and substrate interfaces, transmission factors and interparticle effects. It normalizes amplitudes in nm to the unit incident field at the center and reports intensities in nm².
+
+The default 90° sector width is the **total** width of each wedge. `include_amplitudes=True` returns complex `p` and `s`. `chi_deg` returns an angular intensity map. `i_only` returns `I`, and `i_a` returns `I`, `A` and `A_valid`. Use `q_supported` to distinguish valid forward bins from unsupported bins retained as NaN. `unsupported_q="raise"` rejects unsupported grids. `q=0` represents the forward scattering limit excluding the direct beam. Preserve case order and apply size weights to the two intensities before computing their ratio.
+
+For Cartesian comparisons, use `born` with `unit` geometry. `nrss_radial_qnative.compat.cartesian_raw_intensity` divides by the square of the voxel volume to match the unnormalized FFT's amplitude units. The finite Cartesian Ewald interpolation and azimuthal bin overlaps are separate observation operators.
+
+## Device handoff
+
+Construct on the producing stream or pass `producer_event` and the receiving `stream`. A borrowed morphology keeps the original arrays reachable. Synchronize consumers before changing those arrays, then call `mark_modified` on the writing stream. CuPy runs use device outputs by default. Use `result.wait_on(consumer_stream)` before consuming on a different stream. `result.to_host()` and `result.to_xarray()` are explicit output boundaries. `batch_chunk`, `energy_chunk`, `q_chunk` and `scratch_bytes` bound work tiles. Full returned arrays still occupy memory in the requested residency.
