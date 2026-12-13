@@ -158,6 +158,36 @@ def test_public_hermite_plan_and_residency(backend):
         evaluate(m, p, **controls)
 
 
+@pytest.mark.cuda
+def test_cuda_fixed_sweep_defaults_and_manual_override():
+    cp = pytest.importorskip("cupy")
+    if not cp.cuda.runtime.getDeviceCount():
+        pytest.skip("CUDA device required")
+    data, optics, (case_ids,) = family_payload((0.04, 0.13, 0.28), shuffle=True)
+    families = tuple(tuple(f"{i}-{name}" for name in case_ids) for i in range(5))
+    resident = {key: cp.asarray(np.concatenate([value]*len(families))) if isinstance(value, np.ndarray) else value
+                for key, value in data.items()}
+    resident["case_ids"] = tuple(f"{i}-{name}" for i in range(len(families)) for name in data["case_ids"])
+    morph = RadialMorphology.from_radial_v1(resident, optics=optics)
+    sweep = HermiteSweep(families, reference_indices=(0, 2))
+    energy = np.linspace(E+0.4, E-0.4, 48)
+    options = dict(energy_eV=energy, q_nm_inv=[0, 0.4, 0.8], result_residency="device")
+
+    automatic = evaluate(morph, sweep, **options)
+    forced = evaluate(morph, sweep, **options, batch_chunk=4, energy_chunk=47, scratch_bytes=2*2**30)
+    limited = evaluate(morph, sweep, **options, scratch_bytes=192*2**20)
+    short = evaluate(morph, sweep, **(options | dict(energy_eV=energy[:46])))
+
+    for result, expected in ((automatic, (4, 47)), (forced, (4, 47)), (limited, (5, 8)), (short, (5, 8))):
+        tiles = result["metadata"]["hermite"]
+        assert (tiles["family_chunk"], tiles["energy_chunk"]) == expected
+    assert automatic["case_ids"] == resident["case_ids"]
+    cp.testing.assert_array_equal(automatic["energy_eV"], energy)
+    cp.testing.assert_array_equal(automatic["q_supported"], forced["q_supported"])
+    cp.testing.assert_array_equal(automatic["I_para"], forced["I_para"])
+    cp.testing.assert_allclose(automatic["p"], limited["p"], rtol=1e-10, atol=1e-12)
+
+
 def test_family_validation_identical_paths_and_regular_origin_policy():
     data, optics, families = family_payload((0.2, 0.2, 0.2))
     m = RadialMorphology.from_radial_v1(data, optics=optics)

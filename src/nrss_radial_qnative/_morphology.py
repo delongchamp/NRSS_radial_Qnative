@@ -292,6 +292,10 @@ class RadialMorphology:
             multipole_order = _positive_int(multipole_order, "multipole_order", maximum=512)
         quadrature_order = _positive_int(quadrature_order, "quadrature_order", maximum=64)
         automatic_tiles = xp is not np and solver == "maxwell" and batch_chunk is None and energy_chunk is None
+        automatic_hermite_tiles = (
+            xp is not np and isinstance(hermite, HermiteSweep) and not (hermite.adaptive or hermite.verify)
+            and batch_chunk is None and energy_chunk is None and scratch_bytes is None
+        )
         if not automatic_tiles:
             batch_chunk = 16 if batch_chunk is None else _positive_int(batch_chunk, "batch_chunk")
             energy_chunk = 8 if energy_chunk is None else _positive_int(energy_chunk, "energy_chunk")
@@ -307,6 +311,8 @@ class RadialMorphology:
             if active is not None:
                 self.wait_on(active)
             energy = self._axis(energy_eV, "energy_eV")
+            if automatic_hermite_tiles and energy.size >= 47:
+                batch_chunk, energy_chunk, scratch_bytes = 4, 47, 2*2**30
             q = self._axis(q_nm_inv, "q_nm_inv")
             chi = self._axis(chi_deg, "chi_deg") if chi_deg is not None else None
             if isinstance(hermite, HermitePlan):

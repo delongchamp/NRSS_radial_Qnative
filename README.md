@@ -57,6 +57,8 @@ The approximation interpolates complex Maxwell multipoles using two oriented end
 
 Direct calls stream on NumPy or CuPy. In this solver, `batch_chunk` caps families per tile and `energy_chunk` caps energies. `scratch_bytes` estimates temporary array storage and can also reduce the q tile. Returned arrays, prepared maps and library workspace occupy additional memory. Plans retain oriented responses for one morphology generation, energy axis and set of radial controls. They support new q grids, wedges and layouts. Regular-origin families can use explicit `on_invalid="maxwell"` on a direct call.
 
+On CuPy, a fixed direct sweep with at least 47 energies defaults to caps of four families and 47 energies with a 2 GiB scratch estimate. Supplying `batch_chunk`, `energy_chunk`, or `scratch_bytes` selects manual tiling. For manual tiling and other Hermite runs, omitted controls default to 16 families, eight energies, and 192 MiB.
+
 Set `adaptive=True` to refine geometric failures up to `max_references`. Use `verify=True` to test an interior point per interval against Maxwell on the requested q grid. With both enabled, verification can add a reference. These are calibration points. Test separate held-out cases for an accuracy claim. Set `on_invalid="maxwell"` for explicit fallback when a check fails. Reference, interpolation, verification and fallback counts are in `result["metadata"]["hermite"]`. Set `diagnostics=True` to also return the projection coordinate, chord norm, residual ratio and flags on the case and energy axes. The metadata gives the flag meanings. These arrays use the selected result residency. [Executable example](examples/projected_hermite.py)
 
 ## Device handoff
