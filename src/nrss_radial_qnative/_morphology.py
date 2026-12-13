@@ -491,6 +491,10 @@ class RadialMorphology:
             result["metadata"].update(batch_chunk=min(batch_chunk, shape[0]), energy_chunk=min(energy_chunk, shape[1]),
                                       q_chunk=q.size if q_chunk is None else min(q_chunk, q.size))
         if engine is not None:
+            diagnostics = {name: place(array) for name, array in engine.diagnostics.items()}
+            result.update(diagnostics)
+            if host_tiles:
+                result["metadata"]["output_device_to_host_bytes"] += sum(v.nbytes for v in diagnostics.values())
             result["metadata"]["hermite"] = engine.stats
         return result
 

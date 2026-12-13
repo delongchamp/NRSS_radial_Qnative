@@ -9,6 +9,8 @@ from ._maxwell import angular, coefficients, multipoles, oriented_response
 from ._optics import contrasts
 
 _EPS = np.finfo(float).eps
+_FLAG_LABELS = {1: "short_chord", 2: "outside_chord", 4: "path_reversal", 8: "excess_residual",
+                16: "insufficient_endpoint_modes", 32: "nonfinite_projection", 64: "identical", 128: "fallback"}
 
 
 def _integer(value, label, minimum=1):
@@ -34,6 +36,7 @@ class HermiteSweep:
     verify: bool = False
     sector_tolerance: float = 5e-5
     anisotropy_tolerance: float = 5e-6
+    diagnostics: bool = False
 
     def __post_init__(self):
         families = tuple(self.families)
@@ -118,7 +121,7 @@ def _inner(radial, tangential, other_r, other_t, measure, xp):
     return xp.sum((radial.conj()*other_r + 2*tangential.conj()*other_t).real*measure, axis=-1)
 
 
-def _coordinates(er, et, r, left, right, xp, residual_limit):
+def _coordinates(er, et, r, left, right, xp, residual_limit, details=False):
     measure = _cell_measure(r, xp)[:, None, None]
     start_r, start_t = er[:, left:left+1], et[:, left:left+1]
     end_r, end_t = er[:, right:right+1], et[:, right:right+1]
@@ -139,10 +142,19 @@ def _coordinates(er, et, r, left, right, xp, residual_limit):
     t = xp.clip(raw, 0, 1)
     ur, ut = yr-t[..., None]*dr, yt-t[..., None]*dt
     radius = xp.sqrt(_inner(ur, ut, ur, ut, measure, xp)/safe)
-    invalid = (short & ~identical) | outside | ~xp.isfinite(raw) | ~xp.isfinite(radius)
+    nonfinite = ~xp.isfinite(raw) | ~xp.isfinite(radius)
+    invalid = (short & ~identical) | outside | nonfinite
     if residual_limit is not None:
         invalid |= radius > residual_limit
-    return t, ur, ut, dr, dt, radius, identical, invalid
+    diagnostic = None
+    if details:
+        flags = (short & ~identical).astype(xp.uint8) | ((raw < -slack) | (raw > 1+slack)).astype(xp.uint8)*2
+        flags[:, 1:] |= backwards.astype(xp.uint8)*4
+        if residual_limit is not None:
+            flags |= (radius > residual_limit).astype(xp.uint8)*8
+        flags |= nonfinite.astype(xp.uint8)*32 | identical.astype(xp.uint8)*64
+        diagnostic = (raw, xp.sqrt(norm), flags)
+    return t, ur, ut, dr, dt, radius, identical, invalid, diagnostic
 
 
 def _contract(weights, radial, tangential):
@@ -211,6 +223,7 @@ class HermiteEngine:
         self.width = _storage_order(self.data, r, ns, k0, geometry, order, self.xp)
         self.origin_families = self._check_families()
         self.family_fallback = dict.fromkeys(self.origin_families, "regular_origin")
+        self.diagnostics = {}
         self.stats = dict(reference_profiles=0, interpolated_profiles=0, fallback_profiles=0,
                           identical_reuses=0, reference_builds=0, cached_reference_profiles=0,
                           radial_integrations=0, endpoint_batches=0, exact_batches=0, verification_solves=0,
@@ -325,15 +338,19 @@ class HermiteEngine:
             self.stats["exact_batches"] += 1
             self.stats["radial_integrations"] += f.size*(1 + bool(self.extrapolate and r.shape[-1] > 1))
 
-    def _interval(self, state, left, right):
+    def _interval(self, state, left, right, details=False):
         _, radius, _, _, er, et, _, cutoffs, _ = state
-        result = _coordinates(er, et, radius, left, right, self.xp, self.residual_limit)
+        result = _coordinates(er, et, radius, left, right, self.xp, self.residual_limit, details)
         active_envelope = self.xp.maximum(cutoffs[:, left:left+1], cutoffs[:, right:right+1])
-        invalid = result[-1]
-        invalid |= cutoffs[:, left+1:right] > active_envelope
+        unsupported = cutoffs[:, left+1:right] > active_envelope
+        invalid, diagnostic = result[-2:]
+        invalid |= unsupported
+        if diagnostic is not None:
+            _, _, flags = diagnostic
+            flags |= unsupported.astype(self.xp.uint8)*16
         return result
 
-    def _evaluate(self, group, e, state, refs):
+    def _evaluate(self, group, e, state, refs, *, details=False):
         xp = self.xp
         cutoffs, width = state[-2:]
         out = xp.empty((2, *cutoffs.shape, width), dtype=xp.complex128)
@@ -347,9 +364,9 @@ class HermiteEngine:
                                                         w0.nbytes + f0.nbytes + w1.nbytes + f1.nbytes)
             out[:, :, right] = f1
             if right-left > 1:
-                t, ur, ut, dr, dt, residual, identical, invalid = self._interval(state, left, right)
+                t, ur, ut, dr, dt, residual, identical, invalid, diagnostic = self._interval(state, left, right, details)
                 out[:, :, left+1:right] = xp.stack(_interpolate(f0, f1, w0, w1, t, ur, ut, dr, dt))
-                diagnostics.append((left, right, t, residual, identical, invalid))
+                diagnostics.append((left, right, t, residual, identical, invalid, diagnostic))
             f0, w0 = f1, w1
         return out, diagnostics
 
@@ -440,7 +457,7 @@ class HermiteEngine:
                     scores = []
                     spans = [(left, right) for left, right in zip(refs, refs[1:]) if right-left > 1]
                     for left, right in spans:
-                        *_, residual, _, invalid = self._interval(state, left, right)
+                        *_, residual, _, invalid, _ = self._interval(state, left, right)
                         score = xp.where(invalid, 1 + xp.nan_to_num(residual, nan=1.), 0)
                         scores.append(score.max(axis=(0, 2)))
                     if scores:
@@ -467,17 +484,17 @@ class HermiteEngine:
     def _diagnose(self, diagnostics, group, e, state, out, verified):
         xp = self.xp
         refined = []
-        for left, right, t, residual, identical, invalid in diagnostics:
+        for left, right, t, residual, identical, invalid, diagnostic in diagnostics:
             flags = xp.stack((invalid, identical))
             summary = xp.stack((t.min(), t.max(), residual.max()))
-            refined.append((left, right, flags, summary))
+            refined.append((left, right, flags, summary, residual, diagnostic))
         # One small control transfer per block, independent of q tiles.
-        values = xp.concatenate([xp.concatenate((flags.ravel(), limits)) for _, _, flags, limits in refined])
+        values = xp.concatenate([xp.concatenate((flags.ravel(), limits)) for _, _, flags, limits, *_ in refined])
         values = self._readback(values)
         mask = np.zeros(state[-2].shape, dtype=bool)
         geometric = 0
         cursor = 0
-        for i, (left, right, flags, _) in enumerate(refined):
+        for i, (left, right, flags, _, residual_values, diagnostic) in enumerate(refined):
             width = flags.size
             invalid, identical = values[cursor:cursor+width].astype(bool).reshape(flags.shape)
             geometric += int(invalid.sum())
@@ -492,6 +509,13 @@ class HermiteEngine:
             stats["identical_reuses"] += int((identical & ~invalid).sum())
             stats["interpolated_profiles"] += int(invalid.size-invalid.sum())
             mask[:, left+1:right] = invalid
+            if diagnostic is not None:
+                coordinate, chord, flags = diagnostic
+                flags |= xp.asarray(invalid, dtype=xp.uint8)*128
+                rows = xp.asarray(state[0][:, left+1:right].ravel())
+                for name, value in (("hermite_t", coordinate), ("hermite_chord_norm", xp.broadcast_to(chord, coordinate.shape)),
+                                    ("hermite_residual_ratio", residual_values), ("hermite_flags", flags)):
+                    self.diagnostics[name][rows, e] = value.reshape(rows.size, e.stop-e.start)
         if mask.any():
             if self.sweep.on_invalid == "raise":
                 f, n, j = np.argwhere(mask)[0]
@@ -508,6 +532,12 @@ class HermiteEngine:
 
     def tiles(self, scratch, batch, energies, q_count, chi_count, q, sector_weight):
         xp = self.xp
+        if self.sweep.diagnostics:
+            shape = len(self.data["case_ids"]), self.energy.size
+            self.diagnostics = {name: xp.full(shape, xp.nan) for name in
+                                ("hermite_t", "hermite_chord_norm", "hermite_residual_ratio")}
+            self.diagnostics["hermite_flags"] = xp.zeros(shape, dtype=xp.uint8)
+            self.stats["diagnostic_flag_meanings"] = dict(_FLAG_LABELS)
         if self.sweep.adaptive:
             self._refine(scratch, energies, q_count, chi_count, q, sector_weight)
         for families in self._groups():
@@ -519,8 +549,10 @@ class HermiteEngine:
                     out = xp.empty((2, *state[-2].shape, state[-1]), dtype=xp.complex128)
                     self._exact(np.ones(state[-2].shape, dtype=bool), e, state, out)
                     self._fallback(fallback, int(state[-2].size))
+                    if self.diagnostics:
+                        self.diagnostics["hermite_flags"][xp.asarray(state[0].ravel()), e] = 128
                 else:
-                    out, diagnostics = self._evaluate(group, e, state, refs)
+                    out, diagnostics = self._evaluate(group, e, state, refs, details=self.sweep.diagnostics)
                     self.stats["reference_profiles"] += len(group)*(e.stop-e.start)*len(refs)
                     if diagnostics:
                         verified = None

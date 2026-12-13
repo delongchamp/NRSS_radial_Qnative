@@ -39,7 +39,7 @@ def test_cubic_complex_response_and_off_chord_shape():
     et[0, -1, 0, 0] += 1
     er[0, 2, 0, 1] += 0.17j
     er[0, 3, 0, 1] -= 0.04j
-    T, ur, ut, dr, dt, _, _, invalid = _coordinates(er, et, np.array([[1., 2.]]), 0, 4, np, None)
+    T, ur, ut, dr, dt, _, _, invalid, _ = _coordinates(er, et, np.array([[1., 2.]]), 0, 4, np, None)
     np.testing.assert_allclose(T.ravel(), t)
     assert not invalid.any()
 
@@ -111,7 +111,7 @@ def test_public_hermite_plan_and_residency(backend):
             event = write.record()
     m = RadialMorphology.from_radial_v1(data, optics=optics, stream=producer, producer_event=event)
     controls = dict(energy_eV=[E+0.2, E-0.3], stream=producer)
-    sweep = HermiteSweep(families, reference_indices=(0, 2, 4))
+    sweep = HermiteSweep(families, reference_indices=(0, 2, 4), diagnostics=True)
     p = m.prepare_hermite(hermite=sweep, **controls)
     assert 0 < p.nbytes < 2**20
     direct = evaluate(m, sweep, **controls, batch_chunk=1, energy_chunk=1, q_chunk=2, chi_deg=[0, 45, 90])
@@ -128,6 +128,12 @@ def test_public_hermite_plan_and_residency(backend):
     assert summary["reference_builds"] == 6 and summary["radial_integrations"] == 12
     assert out["metadata"]["copied_field_bytes"] == 0
     assert out["I_chi"].shape == (5, 2, 4, 3)
+    reference_rows = [data["case_ids"].index(families[0][j]) for j in (0, 2, 4)]
+    target_rows = [data["case_ids"].index(families[0][j]) for j in (1, 3)]
+    assert np.isnan(out["hermite_t"][reference_rows]).all()
+    assert ((out["hermite_t"][target_rows] > 0) & (out["hermite_t"][target_rows] < 1)).all()
+    assert (out["hermite_chord_norm"][target_rows] > 0).all()
+    assert not out["hermite_flags"].any()
     assert not out["q_supported"][:, :, -1].any()
     with pytest.raises(ValueError, match="outside"):
         evaluate(m, sweep, **controls, unsupported_q="raise")
@@ -171,8 +177,16 @@ def test_family_validation_identical_paths_and_regular_origin_policy():
     m = RadialMorphology.from_radial_v1(data, optics=optics)
     with pytest.raises(ValueError, match="positive first radial knot"):
         evaluate(m, HermiteSweep(families, stride=4))
-    fallback = evaluate(m, HermiteSweep(families, stride=4, on_invalid="maxwell"))
+    fallback = evaluate(m, HermiteSweep(families, stride=4, on_invalid="maxwell", diagnostics=True))
     assert fallback["metadata"]["hermite"]["fallback_reasons"] == {"regular_origin": 10}
+    assert (fallback["hermite_flags"] == 128).all()
+
+    data, optics, families = family_payload((0.0, 0.5, 0.2))
+    m = RadialMorphology.from_radial_v1(data, optics=optics)
+    sweep = HermiteSweep(families, stride=2, on_invalid="maxwell", diagnostics=True)
+    fallback = evaluate(m, sweep)
+    assert (fallback["hermite_t"][1] > 1).all()
+    assert (fallback["hermite_flags"][1] == 130).all()
 
 
 def test_refinement_verification_budget_and_storage_order():

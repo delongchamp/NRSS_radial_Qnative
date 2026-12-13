@@ -52,4 +52,7 @@ class RadialResult(Mapping[str, Any]):
                   ("I_para", "I_perp", "I", "A", "A_valid", "q_supported", "p", "s") if name in source}
         if "I_chi" in source:
             fields["I_chi"] = ((*dims, "chi_deg"), source["I_chi"])
+        for name in ("hermite_t", "hermite_chord_norm", "hermite_residual_ratio", "hermite_flags"):
+            if name in source:
+                fields[name] = (dims[:2], source[name])
         return xr.Dataset(fields, coords=coords, attrs=source["metadata"])
