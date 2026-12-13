@@ -54,6 +54,35 @@ def propagate(r, host, core, er, et, k0, cutoffs, order, step, extrapolate, incr
     return a, b
 
 
+@lru_cache(maxsize=1)
+def _extrapolate_response():
+    import cupy as cp
+
+    return cp.ElementwiseKernel("complex128 fine, complex128 coarse", "complex128 out",
+                               "out = fine + (fine - coarse)/15.0", "extrapolate_radial_response")
+
+
+def response(r, host, core, er, et, k0, cutoffs, order, step, extrapolate, xp):
+    batch, energies, knots = er.shape
+    shape = (batch, energies, order)
+    count = batch*energies*order
+    kernel = _module().get_function("radial_response")
+    fields = tuple(xp.ascontiguousarray(x) for x in (r, host, core, er, et, k0, cutoffs))
+    sizes = tuple(map(np.int32, (count, energies, knots, order)))
+    grid, block = ((count+63)//64,), (64,)
+    coeff = xp.empty((2, *shape), dtype=xp.complex128)
+    weights = xp.empty((3, knots, *shape), dtype=xp.complex128)
+    kernel(grid, block, (*fields, *sizes, np.float64(step), coeff, weights))
+    if extrapolate and knots > 1:
+        coarse = xp.empty_like(coeff)
+        coarse_weights = xp.empty_like(weights)
+        kernel(grid, block, (*fields, *sizes, np.float64(2*step), coarse, coarse_weights))
+        combine = _extrapolate_response()
+        combine(coeff, coarse, coeff)
+        combine(weights, coarse_weights, weights)
+    return coeff, weights.transpose(0, 2, 3, 4, 1)
+
+
 def project(a, b, mu, kh, xp):
     block = 128
     cos_angle = xp.ascontiguousarray(mu, dtype=xp.complex128)

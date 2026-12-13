@@ -203,6 +203,141 @@ __global__ void radial_propagate(const double* r_data, const Z* host_data,
     b[lane] = f.v;
 }
 
+struct Moments {
+    Z te, tt, tr;
+
+    __device__ void add(Pair electric, Pair magnetic, Z radial, double centrifugal, double weight) {
+        const Z u = electric.u/radial;
+        te += weight*magnetic.u*magnetic.u;
+        tt += weight*electric.v*electric.v;
+        tr += (weight*centrifugal)*u*u;
+    }
+};
+
+__device__ Pair response_slope(Pair field, Z er, Z et, double g, bool tm) {
+    return {tm ? et*field.v : field.v, (tm ? g/er - 1.0 : g - et)*field.u};
+}
+
+__device__ Pair response_advance(Pair field, Pair slope, double h) {
+    return {field.u + h*slope.u, field.v + h*slope.v};
+}
+
+__device__ double response_scale(Pair& field) {
+    const double magnitude = fmax(abs(field.u), abs(field.v));
+    if (magnitude >= 1e-60 && magnitude <= 1e60) return 1.0;
+    const double scale = fmax(magnitude, 1e-300);
+    field.u /= scale;
+    field.v /= scale;
+    return scale;
+}
+
+extern "C" __global__ void radial_response(const double* radii, const Z* hosts, const Z* cores,
+        const Z* radial, const Z* tangential, const double* wavenumbers, const int* cutoffs,
+        int count, int energies, int knots, int order, double step, Z* coeff, Z* weights) {
+    const int lane = blockDim.x*blockIdx.x + threadIdx.x;
+    if (lane >= count) return;
+    const int profile = lane/order, ell = lane%order + 1;
+    const int cutoff = cutoffs[profile];
+    const double* r = radii + (profile/energies)*knots;
+    const double k0 = wavenumbers[profile%energies];
+    const Z host = hosts[profile];
+    const Z z = k0*r[knots-1]*host;
+    const double argument = abs(z);
+    Z* wt = weights + lane;
+    Z* wtt = wt + (size_t)count*knots;
+    Z* wtr = wtt + (size_t)count*knots;
+    if (ell > cutoff || (ell > argument && ell*log(exp(1.0)*argument/(2*ell)) <= -330)) {
+        for (int knot = 0; knot < knots; ++knot) {
+            const size_t i = (size_t)knot*count;
+            wt[i] = wtt[i] = wtr[i] = Z(0);
+        }
+        coeff[lane] = coeff[count + lane] = Z(0);
+        return;
+    }
+    const Z n = sqrt(cores[profile]);
+    const Pair seed = regular(k0*r[0]*n, ell, false);
+    Pair te = {seed.u, n*seed.v};
+    Pair tm = {seed.u, seed.v/n};
+    radial += (size_t)profile*knots;
+    tangential += (size_t)profile*knots;
+    const double ll = ell*(ell+1.0);
+    Moments left = {Z(0), Z(0), Z(0)};
+    for (int shell = 0; shell < knots - 1; ++shell) {
+        Moments right = {Z(0), Z(0), Z(0)};
+        const double width = r[shell+1] - r[shell];
+        const Z dr = radial[shell+1] - radial[shell];
+        const Z dt = tangential[shell+1] - tangential[shell];
+        for (double start = r[shell]; start < r[shell+1];) {
+            const double remaining = r[shell+1] - start;
+            const double h = remaining <= 8e-15*fmax(r[shell+1], 1.0) ? remaining
+                            : fmin(fmin(step, 0.4*start/(cutoff+1)), remaining);
+            const double stop = fmin(start + h, r[shell+1]), middle = (start + stop)/2;
+            const double f0 = (start-r[shell])/width, fm = (middle-r[shell])/width, f1 = (stop-r[shell])/width;
+            const Z er0 = radial[shell] + f0*dr, erm = radial[shell] + fm*dr, er1 = radial[shell] + f1*dr;
+            const Z et0 = tangential[shell] + f0*dt, etm = tangential[shell] + fm*dt, et1 = tangential[shell] + f1*dt;
+            const double x0 = k0*start, xm = k0*middle, x1 = k0*stop;
+            const double g0 = ll/(x0*x0), gm = ll/(xm*xm), g1 = ll/(x1*x1);
+            const double dx = k0*(stop-start), w = dx/6;
+            const Pair ea = response_slope(te, er0, et0, g0, false);
+            const Pair ma = response_slope(tm, er0, et0, g0, true);
+            const Pair eb_state = response_advance(te, ea, dx/2), mb_state = response_advance(tm, ma, dx/2);
+            const Pair eb = response_slope(eb_state, erm, etm, gm, false);
+            const Pair mb = response_slope(mb_state, erm, etm, gm, true);
+            const Pair ec_state = response_advance(te, eb, dx/2), mc_state = response_advance(tm, mb, dx/2);
+            const Pair ec = response_slope(ec_state, erm, etm, gm, false);
+            const Pair mc = response_slope(mc_state, erm, etm, gm, true);
+            const Pair ed_state = response_advance(te, ec, dx), md_state = response_advance(tm, mc, dx);
+            const Pair ed = response_slope(ed_state, er1, et1, g1, false);
+            const Pair md = response_slope(md_state, er1, et1, g1, true);
+            left.add(tm, te, er0, g0, w*(1-f0));
+            left.add(mb_state, eb_state, erm, gm, 2*w*(1-fm));
+            left.add(mc_state, ec_state, erm, gm, 2*w*(1-fm));
+            left.add(md_state, ed_state, er1, g1, w*(1-f1));
+            right.add(tm, te, er0, g0, w*f0);
+            right.add(mb_state, eb_state, erm, gm, 2*w*fm);
+            right.add(mc_state, ec_state, erm, gm, 2*w*fm);
+            right.add(md_state, ed_state, er1, g1, w*f1);
+            te = response_advance(te, {ea.u + 2.0*(eb.u+ec.u) + ed.u, ea.v + 2.0*(eb.v+ec.v) + ed.v}, w);
+            tm = response_advance(tm, {ma.u + 2.0*(mb.u+mc.u) + md.u, ma.v + 2.0*(mb.v+mc.v) + md.v}, w);
+            const double se = response_scale(te), sm = response_scale(tm);
+            if (se != 1 || sm != 1) {
+                left.te /= se; left.te /= se; right.te /= se; right.te /= se;
+                left.tt /= sm; left.tt /= sm; right.tt /= sm; right.tt /= sm;
+                left.tr /= sm; left.tr /= sm; right.tr /= sm; right.tr /= sm;
+                for (int knot = 0; knot < shell; ++knot) {
+                    const size_t i = (size_t)knot*count;
+                    wt[i] /= se; wt[i] /= se;
+                    wtt[i] /= sm; wtt[i] /= sm;
+                    wtr[i] /= sm; wtr[i] /= sm;
+                }
+            }
+            start = stop;
+        }
+        const size_t i = (size_t)shell*count;
+        wt[i] = left.te;
+        wtt[i] = left.tt;
+        wtr[i] = left.tr;
+        left = right;
+    }
+    const size_t last = (size_t)(knots-1)*count;
+    wt[last] = left.te;
+    wtt[last] = left.tt;
+    wtr[last] = left.tr;
+    const Pair reg = regular(z, ell, true), out = outgoing(z, ell);
+    const Z den_e = te.u*(host*out.v) - te.v*out.u;
+    const Z den_m = tm.u*(out.v/host) - tm.v*out.u;
+    coeff[lane] = (te.u*(host*reg.v) - te.v*reg.u)/den_e;
+    coeff[count + lane] = (tm.u*(reg.v/host) - tm.v*reg.u)/den_m;
+    const Z e = ((Z(0,1)*host)/den_e)/den_e;
+    const Z m = ((Z(0,1)/host)/den_m)/den_m;
+    for (int knot = 0; knot < knots; ++knot) {
+        const size_t i = (size_t)knot*count;
+        wt[i] *= e;
+        wtt[i] *= m;
+        wtr[i] *= m;
+    }
+}
+
 extern "C" __global__ void radial_project(const Z* a, const Z* b, const Z* mu_data, const Z* kh,
         int count, int qs, int order, Z* p, Z* s) {
     const int lane = blockDim.x*blockIdx.x + threadIdx.x;

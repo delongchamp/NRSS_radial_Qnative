@@ -10,6 +10,7 @@ import numpy as np
 
 from ._born import BornQuadrature
 from ._distorted import DistortedPlan, baseline_keys
+from ._hermite import HermiteEngine, HermitePlan, HermiteSweep
 from ._maxwell import angular, coefficients, multipoles, sensitivity_coefficients
 from ._optics import contrasts, prepare_optics, sample_optics
 from ._result import RadialResult
@@ -223,6 +224,36 @@ class RadialMorphology:
         settings = (geometry, radial_step_nm, multipole_order, bool(extrapolate))
         return DistortedPlan(ref(self), self._version, tuple(unique), tuple(energy), settings, modes, weights)
 
+    def prepare_hermite(self, *, hermite: HermiteSweep, energy_eV, geometry: str = "snell",
+                        precision: str = "float64", radial_step_nm: float = 0.025,
+                        multipole_order: int | None = None, extrapolate: bool = True, stream=None,
+                        max_bytes: int = 192*2**20, scratch_bytes: int = 192*2**20) -> HermitePlan:
+        """Retain oriented endpoint maps for repeated q evaluation of a fixed sweep."""
+        xp = self._xp
+        self._check_device()
+        if not isinstance(hermite, HermiteSweep) or hermite.adaptive or hermite.verify:
+            raise ValueError("prepare_hermite requires a fixed sweep without q-dependent verification")
+        if precision != "float64" or geometry not in ("unit", "bulk", "snell"):
+            raise ValueError("Hermite plans require float64 and unit, bulk or snell geometry")
+        if not np.isfinite(radial_step_nm) or radial_step_nm < 1e-8:
+            raise ValueError("radial_step_nm must be finite and at least 1e-8 nm")
+        if multipole_order is not None:
+            multipole_order = _positive_int(multipole_order, "multipole_order", maximum=512)
+        max_bytes = _positive_int(max_bytes, "max_bytes")
+        scratch_bytes = _positive_int(scratch_bytes, "scratch_bytes")
+        settings = (geometry, radial_step_nm, multipole_order, bool(extrapolate))
+        with _stream_context(xp, stream) as active:
+            if active is not None:
+                self.wait_on(active)
+            energy = self._axis(energy_eV, "energy_eV")
+            if not bool(((energy > 0) & xp.isfinite(energy)).all()):
+                raise ValueError("energy_eV must be positive and finite")
+            k0 = (2*np.pi/_HC_EV_NM)*energy
+            ns = sample_optics(self._optics, energy, xp)
+            r = xp.broadcast_to(self._data["r_nm"], (len(self._data["case_ids"]), self._data["phi"].shape[-1]))
+            return HermiteEngine(self, hermite, energy, k0, ns, r, *settings).prepare(
+                max_bytes, scratch_bytes, active, settings)
+
     def run(self, *, energy_eV, q_nm_inv, solver: str = "maxwell", geometry: str = "snell",
             total_chi_wedge_deg: float = 90.0, result_layout: str = "i_para_i_perp",
             result_residency: str | None = None, precision: str = "float64", stream=None,
@@ -230,7 +261,7 @@ class RadialMorphology:
             extrapolate: bool = True, quadrature_order: int = 8, batch_chunk: int | None = None,
             energy_chunk: int | None = None, q_chunk: int | None = None, scratch_bytes: int | None = None,
             include_amplitudes: bool = False, chi_deg=None, unsupported_q: str = "mask",
-            distorted_plan: DistortedPlan | None = None) -> RadialResult:
+            distorted_plan: DistortedPlan | None = None, hermite: HermiteSweep | HermitePlan | None = None) -> RadialResult:
         """Evaluate scattering on real vacuum q, preserving the input case and axis order."""
         xp = self._xp
         self._check_device()
@@ -238,8 +269,13 @@ class RadialMorphology:
             raise ValueError("precision must be 'float64'")
         if geometry not in ("unit", "bulk", "snell"):
             raise ValueError("geometry must be 'unit', 'bulk' or 'snell'")
-        if solver not in ("born", "maxwell", "distorted_born"):
-            raise ValueError("solver must be 'born', 'maxwell' or 'distorted_born'")
+        if solver not in ("born", "maxwell", "distorted_born", "projected_hermite"):
+            raise ValueError("solver must be 'born', 'maxwell', 'distorted_born' or 'projected_hermite'")
+        if solver == "projected_hermite":
+            if not isinstance(hermite, (HermiteSweep, HermitePlan)):
+                raise ValueError("projected_hermite requires a HermiteSweep or HermitePlan")
+        elif hermite is not None:
+            raise ValueError("hermite controls require solver='projected_hermite'")
         if result_layout not in ("i_para_i_perp", "i_only", "i_a"):
             raise ValueError("result_layout must be 'i_para_i_perp', 'i_only' or 'i_a'")
         if result_residency is None:
@@ -260,7 +296,7 @@ class RadialMorphology:
             batch_chunk = 16 if batch_chunk is None else _positive_int(batch_chunk, "batch_chunk")
             energy_chunk = 8 if energy_chunk is None else _positive_int(energy_chunk, "energy_chunk")
         if scratch_bytes is None:
-            scratch_bytes = (192 if automatic_tiles else 96)*2**20
+            scratch_bytes = (192 if automatic_tiles or hermite is not None else 96)*2**20
         scratch_bytes = _positive_int(scratch_bytes, "scratch_bytes")
         if q_chunk is not None:
             q_chunk = _positive_int(q_chunk, "q_chunk")
@@ -273,14 +309,16 @@ class RadialMorphology:
             energy = self._axis(energy_eV, "energy_eV")
             q = self._axis(q_nm_inv, "q_nm_inv")
             chi = self._axis(chi_deg, "chi_deg") if chi_deg is not None else None
+            if isinstance(hermite, HermitePlan):
+                hermite._check(self, energy, (geometry, radial_step_nm, multipole_order, bool(extrapolate)), active)
             data = self._solve(energy, q, chi, solver, geometry, total_chi_wedge_deg, result_layout,
                                radial_step_nm, multipole_order, extrapolate, quadrature_order, batch_chunk,
-                               energy_chunk, q_chunk, scratch_bytes, include_amplitudes, unsupported_q, distorted_plan,
+                               energy_chunk, q_chunk, scratch_bytes, include_amplitudes, unsupported_q, distorted_plan, hermite,
                                host_tiles=result_residency == "host" and xp is not np)
             metadata = data["metadata"]
             metadata["result_residency"] = result_residency
             event = active.record() if result_residency == "device" else None
-            owner = (self, active, energy_eV, q_nm_inv, chi_deg)
+            owner = (self, active, energy_eV, q_nm_inv, chi_deg, hermite)
             result = RadialResult(data, event=event, owner=owner)
         return result
 
@@ -295,10 +333,10 @@ class RadialMorphology:
         axis = xp.atleast_1d(source.astype(xp.float64, copy=False))
         if axis.ndim != 1 or not axis.size:
             raise ValueError(f"{name} must be a nonempty one-dimensional grid")
-        return axis
+        return xp.ascontiguousarray(axis)
 
     def _solve(self, energy, q, chi, solver, geometry, wedge, layout, step, order, extrapolate,
-               quadrature, batch_chunk, energy_chunk, q_chunk, scratch, amplitudes, unsupported_q, plan, *, host_tiles):
+               quadrature, batch_chunk, energy_chunk, q_chunk, scratch, amplitudes, unsupported_q, plan, hermite, *, host_tiles):
         xp, data = self._xp, self._data
         case_ids = data["case_ids"]
         coord_ok = ((energy > 0) & xp.isfinite(energy)).all() & ((q >= 0) & xp.isfinite(q)).all()
@@ -310,6 +348,12 @@ class RadialMorphology:
         ns = sample_optics(self._optics, energy, xp)
         r = xp.broadcast_to(data["r_nm"], (len(case_ids), data["phi"].shape[-1]))
         shape = (len(case_ids), energy.size, q.size)
+        engine = None
+        if hermite is not None:
+            retained = hermite if isinstance(hermite, HermitePlan) else None
+            sweep = retained._sweep if retained is not None else hermite
+            engine = HermiteEngine(self, sweep, energy, k0, ns, r, geometry, step, order, extrapolate, retained)
+            engine.check_scratch(scratch, 0 if chi is None else chi.size)
         if batch_chunk is None:
             from ._cuda import maxwell_tiles
             batch_chunk, energy_chunk, q_chunk = maxwell_tiles(
@@ -343,67 +387,83 @@ class RadialMorphology:
         cutoff_step = step*(2 if extrapolate else 1) if xp is not np and solver == "maxwell" else None
         max_order = 0
         legal, valid_wave, diagnostic_tiles = [], [], []
-        for b0 in range(0, len(case_ids), batch_chunk):
-            b = slice(b0, min(b0+batch_chunk, len(case_ids)))
-            for e0 in range(0, energy.size, energy_chunk):
-                e = slice(e0, min(e0+energy_chunk, energy.size))
-                exc, core, scalar, trace, ani = contrasts(data["phi"][b], data["Qrr"][b],
-                                                         data["core_phi"][b], data["exterior_phi"][b],
-                                                         ns[0][e], ns[1][e], xp)
-                host = xp.ones_like(exc) if geometry == "unit" else xp.sqrt(1 + exc)
-                kh = k0[e][None, :] * host
-                nonzero = (abs(core) > 0) | ((abs(scalar) + abs(trace) + abs(ani)) > 0).any(axis=-1)
-                if born is None:
-                    base = host[..., None]**2 + scalar
-                    inc = (trace + ani, trace - ani/2)
-                    er, et = (base, base) if solver == "distorted_born" else (base + inc[0], base + inc[1])
-                    if plan is None:
-                        cutoffs, effective = multipoles(r[b], host, host**2+core, er, et, k0[e], order, xp,
-                                                        maximum_step_nm=cutoff_step)
-                        a, bb = coefficients(r[b], host, host**2+core, er, et, k0[e], cutoffs, effective, step,
-                                             extrapolate, inc if solver == "distorted_born" else None, xp)
-                    else:
-                        a, bb = plan._apply(plan_order[b], e, inc)
-                        effective = a.shape[-1]
-                    max_order = max(max_order, effective)
-                    valid_wave.append((xp.isfinite(a).all(axis=(1, 2)) & xp.isfinite(bb).all(axis=(1, 2))
-                                       & (abs(er) > 1e-12).all(axis=(1, 2))))
-                    diagnostic_tiles.append(case_ids[b])
-                span = q.size if q_chunk is None else q_chunk
-                if born is not None:
-                    bytes_per_q = (b.stop-b.start)*(e.stop-e.start)*bytes_per_pair
-                    span = max(1, min(span, scratch//bytes_per_q))
-                for q0 in range(0, q.size, span):
-                    qs = slice(q0, min(q0+span, q.size))
-                    mu, qh, support = _geometry(k0[e], q[qs], host, geometry, xp)
-                    idx = (b, e, qs)
-                    result["q_supported"][idx] = place(support)
-                    if unsupported_q == "raise":
-                        legal.append(support.all())
+        def solve_tiles():
+            for b0 in range(0, len(case_ids), batch_chunk):
+                b = slice(b0, min(b0+batch_chunk, len(case_ids)))
+                for e0 in range(0, energy.size, energy_chunk):
+                    e = slice(e0, min(e0+energy_chunk, energy.size))
+                    exc, core, scalar, trace, ani = contrasts(data["phi"][b], data["Qrr"][b],
+                                                             data["core_phi"][b], data["exterior_phi"][b],
+                                                             ns[0][e], ns[1][e], xp)
+                    host = xp.ones_like(exc) if geometry == "unit" else xp.sqrt(1 + exc)
+                    nonzero = (abs(core) > 0) | ((abs(scalar) + abs(trace) + abs(ani)) > 0).any(axis=-1)
+                    a = bb = None
+                    if born is None:
+                        base = host[..., None]**2 + scalar
+                        inc = (trace + ani, trace - ani/2)
+                        er, et = (base, base) if solver == "distorted_born" else (base + inc[0], base + inc[1])
+                        if plan is None:
+                            cutoffs, effective = multipoles(r[b], host, host**2+core, er, et, k0[e], order, xp,
+                                                            maximum_step_nm=cutoff_step)
+                            a, bb = coefficients(r[b], host, host**2+core, er, et, k0[e], cutoffs, effective, step,
+                                                 extrapolate, inc if solver == "distorted_born" else None, xp)
+                        else:
+                            a, bb = plan._apply(plan_order[b], e, inc)
+                            effective = a.shape[-1]
+                        valid_wave.append((xp.isfinite(a).all(axis=(1, 2)) & xp.isfinite(bb).all(axis=(1, 2))
+                                           & (abs(er) > 1e-12).all(axis=(1, 2))))
+                        diagnostic_tiles.append(case_ids[b])
+                    span = q.size if q_chunk is None else q_chunk
+                    born_args = None
                     if born is not None:
-                        p, s = born.amplitudes(r[b], core, scalar + trace, ani, k0[e], mu,
-                                               qh, xp, energy_independent=geometry == "unit")
-                    else:
-                        p, s = angular(a, bb, mu, kh, xp)
-                    p = xp.where(nonzero[..., None], p, 0)
-                    s = xp.where(nonzero[..., None], s, 0)
-                    P, T = abs(p)**2, abs(s)**2
-                    average, difference = (P+T)/2, (P-T)*sector_weight
-                    if layout == "i_para_i_perp":
-                        result["I_para"][idx] = place(xp.where(support, average + difference, xp.nan))
-                        result["I_perp"][idx] = place(xp.where(support, average - difference, xp.nan))
-                    else:
-                        result["I"][idx] = place(xp.where(support, average, xp.nan))
-                    if layout == "i_a":
-                        valid = support & (average > 0)
-                        result["A_valid"][idx] = place(valid)
-                        result["A"][idx] = place(xp.where(valid, difference/xp.where(valid, average, 1), xp.nan))
-                    if amplitudes:
-                        result["p"][idx] = place(xp.where(support, p, xp.nan))
-                        result["s"][idx] = place(xp.where(support, s, xp.nan))
-                    if chi is not None:
-                        intensity = P[..., None]*chi_weight + T[..., None]*(1-chi_weight)
-                        result["I_chi"][idx] = place(xp.where(support[..., None], intensity, xp.nan))
+                        born_args = (r[b], core, scalar + trace, ani)
+                        bytes_per_q = (b.stop-b.start)*(e.stop-e.start)*bytes_per_pair
+                        span = max(1, min(span, scratch//bytes_per_q))
+                    yield b, e, host, nonzero, a, bb, span, born_args
+
+        if engine is None:
+            tiles = solve_tiles()
+        else:
+            tiles = ((*tile, None) for tile in engine.tiles(
+                scratch, batch_chunk, energy_chunk, q.size if q_chunk is None else min(q_chunk, q.size),
+                0 if chi is None else chi.size, q, sector_weight))
+        for b, e, host, nonzero, a, bb, span, born_args in tiles:
+            if a is not None:
+                max_order = max(max_order, a.shape[-1])
+            kh = k0[e][None, :] * host
+            if isinstance(b, np.ndarray) and xp is not np and not host_tiles:
+                b = xp.asarray(b)
+            for q0 in range(0, q.size, span):
+                qs = slice(q0, min(q0+span, q.size))
+                mu, qh, support = _geometry(k0[e], q[qs], host, geometry, xp)
+                idx = (b, e, qs)
+                result["q_supported"][idx] = place(support)
+                if unsupported_q == "raise":
+                    legal.append(support.all())
+                if born is not None:
+                    p, s = born.amplitudes(*born_args, k0[e], mu,
+                                           qh, xp, energy_independent=geometry == "unit")
+                else:
+                    p, s = angular(a, bb, mu, kh, xp)
+                p = xp.where(nonzero[..., None], p, 0)
+                s = xp.where(nonzero[..., None], s, 0)
+                P, T = abs(p)**2, abs(s)**2
+                average, difference = (P+T)/2, (P-T)*sector_weight
+                if layout == "i_para_i_perp":
+                    result["I_para"][idx] = place(xp.where(support, average + difference, xp.nan))
+                    result["I_perp"][idx] = place(xp.where(support, average - difference, xp.nan))
+                else:
+                    result["I"][idx] = place(xp.where(support, average, xp.nan))
+                if layout == "i_a":
+                    valid = support & (average > 0)
+                    result["A_valid"][idx] = place(valid)
+                    result["A"][idx] = place(xp.where(valid, difference/xp.where(valid, average, 1), xp.nan))
+                if amplitudes:
+                    result["p"][idx] = place(xp.where(support, p, xp.nan))
+                    result["s"][idx] = place(xp.where(support, s, xp.nan))
+                if chi is not None:
+                    intensity = P[..., None]*chi_weight + T[..., None]*(1-chi_weight)
+                    result["I_chi"][idx] = place(xp.where(support[..., None], intensity, xp.nan))
         if legal and not bool(xp.stack(legal).all()):
             raise ValueError("q_nm_inv contains bins outside the validated forward propagation domain")
         if valid_wave:
@@ -430,6 +490,8 @@ class RadialMorphology:
         if xp is not np and solver == "maxwell":
             result["metadata"].update(batch_chunk=min(batch_chunk, shape[0]), energy_chunk=min(energy_chunk, shape[1]),
                                       q_chunk=q.size if q_chunk is None else min(q_chunk, q.size))
+        if engine is not None:
+            result["metadata"]["hermite"] = engine.stats
         return result
 
 

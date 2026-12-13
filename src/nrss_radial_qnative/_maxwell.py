@@ -84,10 +84,18 @@ def _riccati(ell, z, outgoing=False):
 
 def sensitivity_coefficients(r, host, core, base, k0, cutoffs, order, step_nm, extrapolate):
     """Zero-order multipoles and knot sensitivities of a diffuse isotropic sphere."""
+    return oriented_response(r, host, core, base, base, k0, cutoffs, order, step_nm, extrapolate, np)
+
+
+def oriented_response(r, host, core, er, et, k0, cutoffs, order, step_nm, extrapolate, xp):
+    """Return TE/TM coefficients and the TE, TM tangential and TM radial knot maps."""
+    if xp is not np:
+        from ._cuda import response
+        return response(r, host, core, er, et, k0, cutoffs, order, step_nm, extrapolate, xp)
     active, ell = _active_waves(r, host, k0, cutoffs, order)
-    fine, weights = _integrate(r, host, core, base, base, k0, ell, step_nm, None, sensitivity=True)
+    fine, weights = _integrate(r, host, core, er, et, k0, ell, step_nm, None, sensitivity=True)
     if extrapolate and r.shape[-1] > 1:
-        coarse, coarse_weights = _integrate(r, host, core, base, base, k0, ell, 2*step_nm, None, sensitivity=True)
+        coarse, coarse_weights = _integrate(r, host, core, er, et, k0, ell, 2*step_nm, None, sensitivity=True)
         fine += (fine-coarse)/15
         weights += (weights-coarse_weights)/15
     return np.where(active[None], fine, 0), np.where(active[None, ..., None], weights, 0)

@@ -39,6 +39,26 @@ The default 90° sector width is the **total** width of each wedge. `include_amp
 
 For Cartesian comparisons, use `born` with `unit` geometry. `nrss_radial_qnative.compat.cartesian_raw_intensity` divides by the square of the voxel volume to match the unnormalized FFT's amplitude units. The finite Cartesian Ewald interpolation and azimuthal bin overlaps are separate observation operators.
 
+## Projected Hermite sweeps
+
+Use `HermiteSweep` to declare an ordered path of actual morphologies at each radius. Within a family, the radial grid, composition, core and exterior must match. The shell orientation may change. Case IDs are opaque labels, and results follow the original flat input order. Select the first and last positions and any additional references with `reference_indices`, or set a positive `stride` to include every kth position and the last. Use `(0,)` for a singleton.
+
+```python
+from nrss_radial_qnative import HermiteSweep
+
+sweep = HermiteSweep(families=(family_case_ids,), reference_indices=(0, 2, 4))
+exact = morph.run(energy_eV=energies, q_nm_inv=q)
+direct = morph.run(energy_eV=energies, q_nm_inv=q, solver="projected_hermite", hermite=sweep)
+plan = morph.prepare_hermite(energy_eV=energies, hermite=sweep, max_bytes=128*2**20)
+again = morph.run(energy_eV=energies, q_nm_inv=new_q, solver="projected_hermite", hermite=plan)
+```
+
+The approximation interpolates complex Maxwell multipoles using two oriented endpoint solutions and their linear responses. It uses each target's dielectric tensor and a first-order correction transverse to the endpoint chord. The all-energy, all-case default remains full Maxwell. A suitable reference spacing and the error in intensity or anisotropy depend on the optical tensors and paths. Compare held-out cases with full Maxwell for each new regime.
+
+Direct calls stream on NumPy or CuPy. In this solver, `batch_chunk` caps families per tile and `energy_chunk` caps energies. `scratch_bytes` estimates temporary array storage and can also reduce the q tile. Returned arrays, prepared maps and library workspace occupy additional memory. Plans retain oriented responses for one morphology generation, energy axis and set of radial controls. They support new q grids, wedges and layouts. Regular-origin families can use explicit `on_invalid="maxwell"` on a direct call.
+
+Set `adaptive=True` to refine geometric failures up to `max_references`. Use `verify=True` to test an interior point per interval against Maxwell on the requested q grid. With both enabled, verification can add a reference. These are calibration points. Test separate held-out cases for an accuracy claim. Set `on_invalid="maxwell"` for explicit fallback when a check fails. Reference, interpolation, verification and fallback counts are in `result["metadata"]["hermite"]`. [Executable example](examples/projected_hermite.py)
+
 ## Device handoff
 
 Construct on the producing stream or pass `producer_event` and the receiving `stream`. A borrowed morphology keeps the original arrays reachable. Synchronize consumers before changing those arrays, then call `mark_modified` on the writing stream. CuPy runs use device outputs by default. Use `result.wait_on(consumer_stream)` before consuming on a different stream. `result.to_host()` and `result.to_xarray()` are explicit output boundaries.
